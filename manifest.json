@@ -1,0 +1,58 @@
+{
+  "identifier": "com.nexion.official.docker-manager",
+  "name": "Docker Manager",
+  "version": "1.0.0",
+  "description": "Manage Docker containers from the toolbar — start, stop, restart, and inspect containers without leaving Nexion.",
+  "author": "Nexion",
+  "main": "main.js",
+  "icon": "icon.png",
+  "activationEvents": [
+    "onStartup"
+  ],
+  "contributes": {
+    "tools": [
+      {
+        "id": "docker",
+        "displayName": "Docker",
+        "tooltip": "List Containers",
+        "systemIcon": "shippingbox.fill",
+        "action": "docker.ps",
+        "execution": "floating"
+      }
+    ],
+    "commands": [
+      {
+        "id": "docker.ps",
+        "title": "Docker: List Containers"
+      },
+      {
+        "id": "docker.start",
+        "title": "Docker: Start Container"
+      },
+      {
+        "id": "docker.stop",
+        "title": "Docker: Stop Container"
+      },
+      {
+        "id": "docker.restart",
+        "title": "Docker: Restart Container"
+      },
+      {
+        "id": "docker.logs",
+        "title": "Docker: Show Logs"
+      },
+      {
+        "id": "docker.compose.up",
+        "title": "Docker: Compose Up"
+      },
+      {
+        "id": "docker.compose.down",
+        "title": "Docker: Compose Down"
+      }
+    ]
+  },
+  "permissions": [
+    "terminal.send",
+    "process.spawn"
+  ]
+}
