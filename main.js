@@ -1,314 +1,587 @@
-// Docker Manager — Manage Docker containers from the toolbar
-// Primary capability: Tools (Toolbar Button)
+// Docker Manager 2.0
+//
+// A web panel (ui/) for the local Docker daemon, plus the 1.0 commands.
+// On a Nexion without web panels the toolbar button opens the 1.0
+// terminal table instead.
+//
+// Nothing runs while no panel is open. With one or more open, a single
+// `docker events` stream (polling every 10 s when it cannot run) keeps
+// one shared container list fresh; each panel then has at most a log
+// stream and a stats stream, for the container it shows, and every one
+// of them stops when the panel closes.
 
+"use strict";
+
+var PANEL = "containers";
+var POLL_MS = 10000;
+var EVENT_DEBOUNCE_MS = 300;
+var LOG_TAIL = 500;
+
+// Small helpers
+function shellQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
+function isContainerID(s) {
+  return typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(s);
+}
+
+// Runs docker, collects its output, and calls back once with
+// `{ code, stdout, stderr }`. Never blocks the plugin.
+function docker(args, done) {
+  var out = "", err = "";
+  var handle = nexion.process.start("docker", args, {
+    onStdout: function (s) { out += s; },
+    onStderr: function (s) { err += s; },
+    onExit: function (code) { if (done) done({ code: code, stdout: out, stderr: err }); }
+  });
+  if (!handle && done) done({ code: -1, stdout: "", stderr: "Too many Docker commands running; try again." });
+  return handle;
+}
+
+function exitOf(status) {
+  var m = /^Exited \((-?\d+)\)/.exec(status || "");
+  return m ? m[1] : "";
+}
+
+// Calls `fn` for each complete line of a stream, holding a partial one.
+function lineSplitter(fn) {
+  var rest = "";
+  return function (chunk) {
+    var text = rest + chunk;
+    var lines = text.split("\n");
+    rest = lines.pop();
+    for (var i = 0; i < lines.length; i++) if (lines[i]) fn(lines[i]);
+  };
+}
+
+function parseLabels(raw) {
+  var labels = {};
+  if (!raw) return labels;
+  String(raw).split(",").forEach(function (pair) {
+    var eq = pair.indexOf("=");
+    if (eq > 0) labels[pair.slice(0, eq)] = pair.slice(eq + 1);
+  });
+  return labels;
+}
+
+// "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 9000/tcp" →
+// [{ host: 8080, container: 80, proto: "tcp", ip: "0.0.0.0" }, { container: 9000, proto: "tcp" }]
+function parsePorts(raw) {
+  var seen = {}, ports = [];
+  if (!raw) return ports;
+  String(raw).split(",").forEach(function (chunk) {
+    chunk = chunk.trim();
+    if (!chunk) return;
+    var m = chunk.match(/^(.*):(\d+)(?:-\d+)?->(\d+)(?:-\d+)?\/(\w+)$/);
+    var port;
+    if (m) {
+      var ip = m[1].replace(/^\[|\]$/g, "");
+      port = { ip: ip, host: Number(m[2]), container: Number(m[3]), proto: m[4] };
+    } else {
+      var p = chunk.match(/^(\d+)(?:-\d+)?\/(\w+)$/);
+      if (!p) return;
+      port = { container: Number(p[1]), proto: p[2] };
+    }
+    // Same mapping on IPv4 and IPv6: show it once.
+    var key = (port.host || "") + ">" + port.container + "/" + port.proto;
+    if (seen[key]) return;
+    seen[key] = true;
+    ports.push(port);
+  });
+  return ports;
+}
+
+function containerFromPs(row) {
+  var labels = parseLabels(row.Labels);
+  return {
+    id: row.ID,
+    name: row.Names,
+    image: row.Image,
+    state: row.State,
+    status: row.Status,
+    health: row.HealthStatus && row.HealthStatus !== "none" ? row.HealthStatus : null,
+    created: row.CreatedAt,
+    runningFor: row.RunningFor,
+    ports: parsePorts(row.Ports),
+    networks: row.Networks ? String(row.Networks).split(",") : [],
+    compose: labels["com.docker.compose.project"] ? {
+      project: labels["com.docker.compose.project"],
+      service: labels["com.docker.compose.service"] || null,
+      workingDir: labels["com.docker.compose.project.working_dir"] || null,
+      configFiles: labels["com.docker.compose.project.config_files"] || null
+    } : null
+  };
+}
+
+// The shared container list
+var service = {
+  status: "idle",      // idle | loading | ready | missing | down
+  error: null,
+  containers: [],
+  updatedAt: 0,
+  events: null,        // the `docker events` handle while it runs
+  pollTimer: null,
+  debounceTimer: null,
+  refreshing: false,
+  refreshAgain: false,
+
+  snapshot: function () {
+    return { type: "list", status: this.status, error: this.error,
+             containers: this.containers, updatedAt: this.updatedAt };
+  },
+
+  publish: function () {
+    if (nexion.ui.broadcastWebPanel) nexion.ui.broadcastWebPanel(PANEL, this.snapshot());
+  },
+
+  // First panel opened: start watching.
+  start: function () {
+    if (this.status !== "idle") return;
+    if (!nexion.process.which("docker")) {
+      this.status = "missing";
+      this.error = "The docker command was not found on this Mac.";
+      this.publish();
+      return;
+    }
+    this.status = "loading";
+    this.refresh();
+  },
+
+  // Last panel closed: everything stops.
+  stop: function () {
+    if (this.events) { this.events.kill(); this.events = null; }
+    if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
+    if (this.debounceTimer) { clearTimeout(this.debounceTimer); this.debounceTimer = null; }
+    this.status = "idle";
+    this.containers = [];
+  },
+
+  refresh: function () {
+    var self = this;
+    if (this.status === "idle" || this.status === "missing") return;
+    if (this.refreshing) { this.refreshAgain = true; return; }
+    this.refreshing = true;
+    docker(["ps", "-a", "--no-trunc", "--format", "{{json .}}"], function (r) {
+      self.refreshing = false;
+      if (self.status === "idle") return; // stopped meanwhile
+      if (r.code === 127) {
+        // `env` could not find docker on the PATH.
+        self.status = "missing";
+        self.error = "The docker command was not found on this Mac.";
+        self.containers = [];
+        self.stopEvents();
+      } else if (r.code !== 0) {
+        self.status = "down";
+        self.error = (r.stderr || "").trim().split("\n").pop() || "Docker is not running.";
+        self.containers = [];
+        self.stopEvents();
+        self.ensurePolling();
+      } else {
+        var list = [];
+        r.stdout.split("\n").forEach(function (line) {
+          if (!line) return;
+          try { list.push(containerFromPs(JSON.parse(line))); } catch (e) { /* a half line: skipped */ }
+        });
+        self.refreshing = true;
+        self.addPolicies(list, function () {
+          self.refreshing = false;
+          if (self.status === "idle") return;
+          self.status = "ready";
+          self.error = null;
+          self.containers = list;
+          self.updatedAt = Date.now();
+          self.ensureEvents();
+          self.publish();
+          if (self.refreshAgain) { self.refreshAgain = false; self.refresh(); }
+        });
+        return;
+      }
+      self.publish();
+      if (self.refreshAgain) { self.refreshAgain = false; self.refresh(); }
+    });
+  },
+
+  // Restart policy of containers that exited with an error, needed to
+  // tell failing from stopped. One inspect per refresh, cached per
+  // container and exit code.
+  policies: {},
+  addPolicies: function (list, done) {
+    var self = this, missing = [], keep = {};
+    list.forEach(function (c) {
+      c.restartPolicy = null;
+      var code = exitOf(c.status);
+      if (c.state !== "exited" || !code || code === "0") return;
+      var known = self.policies[c.id];
+      if (known && known.code === code) { c.restartPolicy = known.policy; keep[c.id] = known; }
+      else missing.push(c);
+    });
+    if (!missing.length) { self.policies = keep; done(); return; }
+    docker(["inspect", "--type", "container", "--format", "{{.Id}} {{.HostConfig.RestartPolicy.Name}}"].concat(missing.map(function (c) { return c.id; })), function (r) {
+      var found = {};
+      (r.stdout || "").split("\n").forEach(function (line) {
+        var parts = line.trim().split(" ");
+        if (parts[0]) found[parts[0]] = parts[1] || "no";
+      });
+      missing.forEach(function (c) {
+        if (!found[c.id]) return; // removed meanwhile: left unknown
+        c.restartPolicy = found[c.id];
+        keep[c.id] = { code: exitOf(c.status), policy: c.restartPolicy };
+      });
+      self.policies = keep;
+      done();
+    });
+  },
+
+  refreshSoon: function () {
+    var self = this;
+    if (this.debounceTimer) return;
+    this.debounceTimer = setTimeout(function () {
+      self.debounceTimer = null;
+      self.refresh();
+    }, EVENT_DEBOUNCE_MS);
+  },
+
+  ensureEvents: function () {
+    var self = this;
+    if (this.events) return;
+    var args = ["events", "--format", "{{json .}}", "--filter", "type=container"];
+    // Only events that change the list (health check execs would
+    // refresh it every few seconds).
+    ["create", "start", "restart", "stop", "die", "kill", "pause", "unpause",
+     "rename", "destroy", "health_status", "update"].forEach(function (e) {
+      args.push("--filter", "event=" + e);
+    });
+    var handle = nexion.process.start("docker", args, {
+      onStdout: lineSplitter(function (line) {
+        // `docker update` may change a restart policy: look again.
+        if (/"(?:Action|status)":"update"/.test(line)) {
+          try { delete self.policies[JSON.parse(line).id]; } catch (e) { self.policies = {}; }
+        }
+        self.refreshSoon();
+      }),
+      onExit: function () {
+        if (self.events !== handle) return;
+        self.events = null;
+        if (self.status !== "idle") { self.ensurePolling(); self.refreshSoon(); }
+      }
+    });
+    if (handle) {
+      this.events = handle;
+      if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
+    } else {
+      this.ensurePolling();
+    }
+  },
+
+  stopEvents: function () {
+    if (!this.events) return;
+    var h = this.events;
+    this.events = null;
+    h.kill();
+  },
+
+  ensurePolling: function () {
+    var self = this;
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(function () { self.refresh(); }, POLL_MS);
+  }
+};
+
+// One open panel
+var openPanels = 0;
+
+function attach(panel) {
+  var logs = null, logsID = null;
+  var stats = null, statsID = null;
+
+  function post(msg) { panel.postMessage(msg); }
+
+  function stopLogs() { if (logs) { var h = logs; logs = null; h.kill(); } logsID = null; }
+  function stopStats() { if (stats) { var h = stats; stats = null; h.kill(); } statsID = null; }
+
+  function startLogs(id) {
+    if (logsID === id && logs) return;
+    stopLogs();
+    logsID = id;
+    var handle = nexion.process.start("docker", ["logs", "-f", "--tail", String(LOG_TAIL), id], {
+      // A container logging in a loop: the page keeps 5000 lines anyway.
+      bufferLimit: 64 * 1024,
+      onStdout: function (s) { if (logs === handle) post({ type: "logs", id: id, stream: "out", text: s }); },
+      onStderr: function (s) { if (logs === handle) post({ type: "logs", id: id, stream: "err", text: s }); },
+      onExit: function (code) {
+        if (logs !== handle) return;
+        logs = null;
+        post({ type: "logsEnded", id: id, code: code });
+      }
+    });
+    if (!handle) { logsID = null; post({ type: "logsEnded", id: id, code: -1, error: "Too many Docker commands running." }); return; }
+    logs = handle;
+  }
+
+  function startStats(id) {
+    if (statsID === id && stats) return;
+    stopStats();
+    statsID = id;
+    var handle = nexion.process.start("docker", ["stats", "--format", "{{json .}}", id], {
+      // docker stats prefixes each refresh with a clear-screen escape.
+      onStdout: lineSplitter(function (line) {
+        if (stats !== handle) return;
+        var at = line.indexOf("{"), end = line.lastIndexOf("}");
+        if (at < 0 || end < at) return;
+        try { post({ type: "stats", id: id, stats: JSON.parse(line.slice(at, end + 1)) }); } catch (e) { /* partial */ }
+      }),
+      onExit: function () { if (stats === handle) stats = null; }
+    });
+    if (handle) stats = handle; else statsID = null;
+  }
+
+  function inspect(id) {
+    docker(["inspect", id], function (r) {
+      if (r.code !== 0) { post({ type: "inspect", id: id, error: (r.stderr || "").trim() || "Inspect failed." }); return; }
+      var data;
+      try { data = JSON.parse(r.stdout)[0]; } catch (e) { post({ type: "inspect", id: id, error: "Unreadable inspect output." }); return; }
+      var cfg = data.Config || {}, state = data.State || {}, host = data.HostConfig || {};
+      post({
+        type: "inspect", id: id,
+        detail: {
+          id: data.Id,
+          name: (data.Name || "").replace(/^\//, ""),
+          image: cfg.Image,
+          command: [].concat(cfg.Entrypoint || [], cfg.Cmd || []).join(" "),
+          workingDir: cfg.WorkingDir || "",
+          created: data.Created,
+          startedAt: state.StartedAt,
+          finishedAt: state.FinishedAt,
+          exitCode: state.ExitCode,
+          restartPolicy: host.RestartPolicy ? host.RestartPolicy.Name : "",
+          restartCount: data.RestartCount || 0,
+          health: state.Health ? {
+            status: state.Health.Status,
+            failingStreak: state.Health.FailingStreak,
+            last: (state.Health.Log || []).slice(-1).map(function (l) {
+              return { exitCode: l.ExitCode, output: String(l.Output || "").slice(0, 2000), end: l.End };
+            })[0] || null
+          } : null,
+          env: (cfg.Env || []).map(function (e) {
+            var eq = e.indexOf("=");
+            return eq < 0 ? { key: e, value: "" } : { key: e.slice(0, eq), value: e.slice(eq + 1) };
+          }),
+          mounts: (data.Mounts || []).map(function (m) {
+            return { type: m.Type, source: m.Source || m.Name || "", destination: m.Destination, rw: m.RW };
+          }),
+          networks: Object.keys((data.NetworkSettings || {}).Networks || {}).map(function (name) {
+            var n = data.NetworkSettings.Networks[name];
+            return { name: name, ip: n.IPAddress || "", gateway: n.Gateway || "" };
+          }),
+          labels: cfg.Labels || {}
+        }
+      });
+    });
+  }
+
+  function act(action, id, name) {
+    var args = {
+      start: ["start", id],
+      stop: ["stop", id],
+      restart: ["restart", id],
+      pause: ["pause", id],
+      unpause: ["unpause", id],
+      remove: ["rm", "-f", id]
+    }[action];
+    if (!args) return;
+    post({ type: "busy", id: id, action: action });
+    docker(args, function (r) {
+      post({ type: "actionResult", id: id, action: action, ok: r.code === 0,
+             error: r.code === 0 ? null : ((r.stderr || "").trim() || action + " failed") });
+      if (r.code !== 0) nexion.notifications.showWarning("Docker " + action + " " + (name || id) + ": " + (r.stderr || "").trim());
+      service.refreshSoon();
+    });
+  }
+
+  // The page names the project; where it lives comes from the containers'
+  // own labels, never from the page.
+  function compose(action, projectName) {
+    var group = null;
+    service.containers.some(function (c) {
+      if (c.compose && c.compose.project === projectName && c.compose.workingDir) { group = c.compose; return true; }
+      return false;
+    });
+    if (!group) return;
+    var flags = action === "up" ? "up -d" : action === "down" ? "down" : action === "restart" ? "restart" : null;
+    if (!flags) return;
+    var files = "";
+    if (group.configFiles) {
+      String(group.configFiles).split(",").forEach(function (f) { if (f) files += " -f " + shellQuote(f); });
+    }
+    nexion.terminal.runInFloatingWindow(
+      "cd " + shellQuote(group.workingDir) + " && docker compose -p " + shellQuote(group.project) + files + " " + flags,
+      { title: "Compose " + action + ": " + group.project, width: 820, height: 480 }
+    );
+  }
+
+  function shell(id, name) {
+    nexion.terminal.runInFloatingWindow(
+      "docker exec -it " + shellQuote(id) + " sh -c 'command -v bash >/dev/null 2>&1 && exec bash || exec sh'",
+      { title: "Shell: " + (name || id), width: 900, height: 560 }
+    );
+  }
+
+  panel.onMessage(function (msg) {
+    if (!msg || typeof msg.type !== "string") return;
+    var id = msg.id;
+    switch (msg.type) {
+      case "pageError":
+        console.error("panel: " + String(msg.message).slice(0, 500) + " at " + String(msg.where).slice(0, 200));
+        break;
+      case "hello":
+        post(service.snapshot());
+        break;
+      case "refresh":
+        if (service.status === "missing") { service.status = "idle"; service.start(); }
+        else service.refresh();
+        break;
+      // The page shows a container's detail (or none): its stats run
+      // only while it is shown.
+      case "detail":
+        if (msg.id === null || msg.id === undefined) { stopStats(); stopLogs(); break; }
+        if (!isContainerID(id)) break;
+        inspect(id);
+        if (msg.running) startStats(id); else stopStats();
+        break;
+      case "logs":
+        if (msg.on && isContainerID(id)) startLogs(id); else stopLogs();
+        break;
+      case "stats":
+        if (msg.on && isContainerID(id)) startStats(id); else stopStats();
+        break;
+      case "action":
+        if (isContainerID(id)) act(msg.action, id, msg.name);
+        break;
+      case "compose":
+        compose(msg.action, msg.group && String(msg.group.project));
+        break;
+      case "shell":
+        if (isContainerID(id)) shell(id, msg.name);
+        break;
+    }
+  });
+
+  panel.onClose(function () {
+    stopLogs();
+    stopStats();
+    openPanels = Math.max(0, openPanels - 1);
+    if (openPanels === 0) service.stop();
+  });
+
+  openPanels += 1;
+  service.start();
+  post(service.snapshot());
+}
+
+// The 1.0 terminal table (fallback and `docker.ps`)
 var PS_SCRIPT = "docker-ps-ui.sh";
 
 var PS_SCRIPT_BODY = [
   "#!/usr/bin/env bash",
   "set -u",
-  "",
-  "B=$'\\033[1m'; DIM=$'\\033[2m'; R=$'\\033[0m'; UL=$'\\033[4m'",
+  "B=$'\\033[1m'; DIM=$'\\033[2m'; R=$'\\033[0m'",
   "CY=$'\\033[38;5;38m'; GRN=$'\\033[38;5;42m'; RED=$'\\033[38;5;203m'",
-  "YLW=$'\\033[38;5;214m'; MAG=$'\\033[38;5;177m'; GRY=$'\\033[38;5;244m'",
-  "WHT=$'\\033[38;5;252m'; BLU=$'\\033[38;5;75m'",
-  "",
+  "YLW=$'\\033[38;5;214m'; MAG=$'\\033[38;5;177m'; GRY=$'\\033[38;5;244m'; BLU=$'\\033[38;5;75m'",
   "cleanup() { tput cnorm 2>/dev/null || true; printf '\\033[0m\\n'; exit 0; }",
   "trap cleanup INT TERM EXIT",
-  "",
   "tput civis 2>/dev/null || true",
-  "",
-  "repeat_char() {",
-  "  local ch=\"$1\" n=\"$2\" out=\"\"",
-  "  local i=0",
-  "  while [ $i -lt $n ]; do out=\"$out$ch\"; i=$((i+1)); done",
-  "  printf '%s' \"$out\"",
-  "}",
-  "",
-  "pad_spaces() { repeat_char ' ' \"$1\"; }",
-  "",
-  "# ── Port parser ──",
-  "# Input:  '0.0.0.0:9000->9000/tcp, 0.0.0.0:9300->9300/tcp'",
-  "# Output: ':9000  :9300' or ':8082->80' or '33060' or '-'",
-  "parse_ports() {",
-  "  local raw=\"$1\" result=''",
-  "  if [ -z \"$raw\" ]; then printf '-'; return; fi",
-  "  local IFS=','",
-  "  for chunk in $raw; do",
-  "    # Trim whitespace",
-  "    chunk=\"${chunk# }\"",
-  "    chunk=\"${chunk% }\"",
-  "    if [[ \"$chunk\" == *'->'* ]]; then",
-  "      # Mapped port: 0.0.0.0:HOST->CONT/proto  or  :::HOST->CONT/proto  or IP:HOST->CONT/proto",
-  "      local host_part=\"${chunk%%->*}\"",
-  "      local cont_part=\"${chunk#*->}\"",
-  "      local hport=\"${host_part##*:}\"",
-  "      local cport=\"${cont_part%%/*}\"",
-  "      # Extract bind address (everything before the last :PORT)",
-  "      local bind_addr=\"${host_part%:*}\"",
-  "      local prefix=':'",
-  "      if [ \"$bind_addr\" != '0.0.0.0' ] && [ \"$bind_addr\" != '::' ]; then",
-  "        prefix=\"${bind_addr}:\"",
-  "      fi",
-  "      if [ \"$hport\" = \"$cport\" ]; then",
-  "        result=\"${result}${prefix}${hport} \"",
-  "      else",
-  "        result=\"${result}${prefix}${hport}->${cport} \"",
-  "      fi",
-  "    else",
-  "      # Internal port: PORT/proto",
-  "      local port=\"${chunk%%/*}\"",
-  "      result=\"${result}${port} \"",
-  "    fi",
-  "  done",
-  "  # Trim trailing space",
-  "  result=\"${result% }\"",
-  "  [ -z \"$result\" ] && result='-'",
-  "  printf '%s' \"$result\"",
-  "}",
-  "",
   "while true; do",
   "  printf '\\033[H\\033[2J'",
-  "  # Read terminal size — try stty first (more reliable in embedded terminals),",
-  "  # then tput, then fallback. Take the larger value for each dimension.",
-  "  _sc=$(stty size 2>/dev/null || echo '0 0')",
-  "  _sr=${_sc%% *}; _scl=${_sc##* }",
-  "  _tr=$(tput lines 2>/dev/null || echo 0)",
-  "  _tc=$(tput cols 2>/dev/null || echo 0)",
-  "  cols=$_scl; [ \"$_tc\" -gt \"$cols\" ] 2>/dev/null && cols=$_tc",
-  "  rows=$_sr;  [ \"$_tr\" -gt \"$rows\" ] 2>/dev/null && rows=$_tr",
-  "  [ \"$cols\" -lt 60 ] && cols=100",
-  "  [ \"$rows\" -lt 10 ] && rows=40",
-  "  inner=$((cols - 2))",
-  "  content_w=$((inner - 2))",
-  "  hline=$(repeat_char '─' \"$inner\")",
-  "",
-  "  # Compute column widths. Row layout (border incl.):",
-  "  # │ <dot 1> <sp 1> <name_w> <sp 1> <st_w> <sp 1> <ports_w> │",
-  "  # content_w = name_w + st_w + ports_w + 4",
-  "  name_w=24; st_w=22",
-  "  ports_w=$((content_w - name_w - st_w - 4))",
-  "  if [ $ports_w -lt 12 ]; then",
-  "    name_w=18; st_w=20",
-  "    ports_w=$((content_w - name_w - st_w - 4))",
-  "  fi",
-  "  [ $ports_w -lt 4 ] && ports_w=4",
-  "",
-  "  # ── Top border ──",
-  "  printf '%s╭%s╮%s\\n' \"$CY\" \"$hline\" \"$R\"",
-  "",
-  "  # ── Title bar ──",
-  "  now=$(date '+%Y-%m-%d %H:%M:%S')",
-  "  title='Docker Containers'",
-  "  tlen=${#title}",
-  "  nlen=${#now}",
-  "  mid_pad=$((content_w - tlen - nlen))",
-  "  [ $mid_pad -lt 1 ] && mid_pad=1",
-  "  mid_spaces=$(pad_spaces \"$mid_pad\")",
-  "  printf '%s│%s %s%s%s%s%s%s%s %s│%s\\n' \\",
-  "    \"$CY\" \"$R\" \"$B\" \"$title\" \"$R\" \"$mid_spaces\" \"$DIM\" \"$now\" \"$R\" \"$CY\" \"$R\"",
-  "",
-  "  printf '%s├%s┤%s\\n' \"$CY\" \"$hline\" \"$R\"",
-  "",
-  "  # ── Header row ──",
-  "  header_text=$(printf '  %-*s %-*s %-*s' \\",
-  "    \"$name_w\" 'NAME' \\",
-  "    \"$st_w\" 'STATUS' \\",
-  "    \"$ports_w\" 'PORTS')",
-  "  printf '%s│%s %s%s%s %s│%s\\n' \"$CY\" \"$R\" \"$B\" \"$header_text\" \"$R\" \"$CY\" \"$R\"",
-  "  printf '%s├%s┤%s\\n' \"$CY\" \"$hline\" \"$R\"",
-  "",
-  "  # ── Body ──",
-  "  body_lines=0",
+  "  printf '%s%sDocker Containers%s  %s%s%s\\n\\n' \"$CY\" \"$B\" \"$R\" \"$DIM\" \"$(date '+%H:%M:%S')\" \"$R\"",
   "  if ! docker info >/dev/null 2>&1; then",
-  "    msg='Docker daemon is not running'",
-  "    mpad=$((content_w - ${#msg} - 2))",
-  "    [ $mpad -lt 0 ] && mpad=0",
-  "    mspaces=$(pad_spaces \"$mpad\")",
-  "    printf '%s│%s %s! %s%s %s│%s\\n' \"$CY\" \"$R\" \"$RED\" \"$msg\" \"$mspaces\" \"$CY\" \"$R\"",
-  "    body_lines=1",
+  "    printf '%s! Docker daemon is not running%s\\n' \"$RED\" \"$R\"",
   "  else",
-  "    data=$(docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}|{{.Ports}}' 2>/dev/null)",
-  "    if [ -z \"$data\" ]; then",
-  "      msg='No containers'",
-  "      mpad=$((content_w - ${#msg}))",
-  "      [ $mpad -lt 0 ] && mpad=0",
-  "      mspaces=$(pad_spaces \"$mpad\")",
-  "      printf '%s│%s %s%s%s%s %s│%s\\n' \"$CY\" \"$R\" \"$DIM\" \"$msg\" \"$mspaces\" \"$R\" \"$CY\" \"$R\"",
-  "      body_lines=1",
-  "    else",
-  "      while IFS='|' read -r cname cstatus cimage cports; do",
-  "        [ -z \"$cname\" ] && continue",
-  "        body_lines=$((body_lines + 1))",
-  "        case \"$cstatus\" in",
-  "          Up*)         dot_ch='●'; sc=\"$GRN\" ;;",
-  "          Exited*)     dot_ch='●'; sc=\"$RED\" ;;",
-  "          Created*)    dot_ch='○'; sc=\"$YLW\" ;;",
-  "          Paused*)     dot_ch='◉'; sc=\"$MAG\" ;;",
-  "          Restarting*) dot_ch='◐'; sc=\"$YLW\" ;;",
-  "          *)           dot_ch='·'; sc=\"$GRY\" ;;",
-  "        esac",
-  "        nm=\"${cname:0:$name_w}\"",
-  "        st=\"${cstatus:0:$st_w}\"",
-  "        pt=$(parse_ports \"$cports\")",
-  "        pt=\"${pt:0:$ports_w}\"",
-  "        printf '%s│%s %s%s%s %-*s %s%-*s%s %s%-*s%s %s│%s\\n' \\",
-  "          \"$CY\" \"$R\" \\",
-  "          \"$sc\" \"$dot_ch\" \"$R\" \\",
-  "          \"$name_w\" \"$nm\" \\",
-  "          \"$sc\"  \"$st_w\" \"$st\" \"$R\" \\",
-  "          \"$BLU\" \"$ports_w\" \"$pt\" \"$R\" \\",
-  "          \"$CY\" \"$R\"",
-  "      done <<< \"$data\"",
-  "    fi",
+  "    data=$(docker ps -a --format '{{.Names}}|{{.Status}}|{{.Ports}}' 2>/dev/null)",
+  "    if [ -z \"$data\" ]; then printf '%sNo containers%s\\n' \"$DIM\" \"$R\"; fi",
+  "    printf '%s  %-28s %-24s %s%s\\n' \"$B\" NAME STATUS PORTS \"$R\"",
+  "    while IFS='|' read -r n s p; do",
+  "      [ -z \"$n\" ] && continue",
+  "      case \"$s\" in Up*) c=\"$GRN\";; Exited*) c=\"$RED\";; Created*|Restarting*) c=\"$YLW\";; Paused*) c=\"$MAG\";; *) c=\"$GRY\";; esac",
+  "      printf '%s●%s %-28.28s %s%-24.24s%s %s%s%s\\n' \"$c\" \"$R\" \"$n\" \"$c\" \"$s\" \"$R\" \"$BLU\" \"${p:--}\" \"$R\"",
+  "    done <<< \"$data\"",
   "  fi",
-  "",
-  "  # ── Fill remaining rows with empty bordered lines ──",
-  "  # 6 fixed lines: top + title + sep + header + sep + bottom  + 1 footer",
-  "  used=$((6 + body_lines + 1))",
-  "  fill=$((rows - used))",
-  "  empty_inner=$(pad_spaces \"$content_w\")",
-  "  while [ $fill -gt 0 ]; do",
-  "    printf '%s│%s %s %s│%s\\n' \"$CY\" \"$R\" \"$empty_inner\" \"$CY\" \"$R\"",
-  "    fill=$((fill - 1))",
-  "  done",
-  "",
-  "  # ── Bottom border ──",
-  "  printf '%s╰%s╯%s\\n' \"$CY\" \"$hline\" \"$R\"",
-  "  printf '%s refresh 10s - Ctrl+C to exit%s' \"$DIM\" \"$R\"",
-  "",
+  "  printf '\\n%srefresh 10s - Ctrl+C to exit%s' \"$DIM\" \"$R\"",
   "  sleep 10",
   "done",
   ""
 ].join("\n");
 
-function ensurePsScript() {
+function openTerminalTable() {
   nexion.data.writeFile(PS_SCRIPT, PS_SCRIPT_BODY);
-  return nexion.data.path + "/" + PS_SCRIPT;
+  nexion.terminal.runInFloatingWindow('bash "' + nexion.data.path + "/" + PS_SCRIPT + '"', {
+    title: "Docker Containers", width: 960, height: 560
+  });
 }
 
+function pickContainer(runningOnly, message, title, then) {
+  var args = runningOnly ? ["ps", "--format", "{{.Names}}\t{{.Status}}"] : ["ps", "-a", "--format", "{{.Names}}\t{{.Status}}"];
+  var result = nexion.process.spawn("docker", args);
+  if (result.exitCode !== 0 || !result.stdout.trim()) {
+    nexion.notifications.showWarning(runningOnly ? "No running containers." : "No Docker containers found.");
+    return;
+  }
+  var items = result.stdout.trim().split("\n").map(function (line) {
+    var parts = line.split("\t");
+    return { label: parts[0] + "  (" + (parts[1] || "") + ")", value: parts[0] };
+  });
+  nexion.notifications.showPicker({ message: message, items: items, title: title }, function (name) {
+    if (name !== null) then(name);
+  });
+}
+
+// Lifecycle
 function activate() {
-  var psScriptPath = ensurePsScript();
+  var hasPanels = typeof nexion.ui.openWebPanel === "function";
 
-  nexion.commands.register("docker.ps", function () {
-    nexion.terminal.runInFloatingWindow('bash "' + psScriptPath + '"', {
-      title: "Docker Containers",
-      width: 960,
-      height: 560
-    });
+  if (hasPanels) nexion.ui.onWebPanelOpen(PANEL, attach);
+
+  nexion.commands.register("docker.open", function () {
+    if (hasPanels) nexion.ui.openWebPanel(PANEL);
+    else openTerminalTable();
   });
-
-  nexion.commands.register("docker.start", function () {
-    var result = nexion.process.spawn("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.Status}}"]);
-    if (result.exitCode !== 0 || !result.stdout.trim()) {
-      nexion.notifications.showWarning("No Docker containers found.");
-      return;
-    }
-    var lines = result.stdout.trim().split("\n");
-    var items = lines.map(function (line) {
-      var parts = line.split("\t");
-      return { label: parts[0] + "  —  " + (parts[1] || ""), value: parts[0] };
-    });
-    nexion.notifications.showPicker({
-      message: "Select a container to start:",
-      items: items,
-      title: "Docker Start"
-    }, function (name) {
-      if (name !== null) {
-        nexion.terminal.runInFloatingWindow("docker start " + name, {
-          title: "Docker Start: " + name
-        });
-      }
-    });
+  nexion.commands.register("docker.openSidebar", function () {
+    if (hasPanels) nexion.ui.openWebPanel(PANEL, { placement: "sidebar" });
+    else openTerminalTable();
   });
-
-  nexion.commands.register("docker.stop", function () {
-    var result = nexion.process.spawn("docker", ["ps", "--format", "{{.Names}}\t{{.Status}}"]);
-    if (result.exitCode !== 0 || !result.stdout.trim()) {
-      nexion.notifications.showWarning("No running containers.");
-      return;
-    }
-    var lines = result.stdout.trim().split("\n");
-    var items = lines.map(function (line) {
-      var parts = line.split("\t");
-      return { label: parts[0] + "  —  " + (parts[1] || ""), value: parts[0] };
-    });
-    nexion.notifications.showPicker({
-      message: "Select a container to stop:",
-      items: items,
-      title: "Docker Stop"
-    }, function (name) {
-      if (name !== null) {
-        nexion.terminal.runInFloatingWindow("docker stop " + name, {
-          title: "Docker Stop: " + name
-        });
-      }
-    });
+  nexion.commands.register("docker.openWindow", function () {
+    if (hasPanels) nexion.ui.openWebPanel(PANEL, { placement: "floating" });
+    else openTerminalTable();
   });
+  nexion.commands.register("docker.ps", openTerminalTable);
 
-  nexion.commands.register("docker.restart", function () {
-    var result = nexion.process.spawn("docker", ["ps", "--format", "{{.Names}}\t{{.Status}}"]);
-    if (result.exitCode !== 0 || !result.stdout.trim()) {
-      nexion.notifications.showWarning("No running containers.");
-      return;
-    }
-    var lines = result.stdout.trim().split("\n");
-    var items = lines.map(function (line) {
-      var parts = line.split("\t");
-      return { label: parts[0] + "  —  " + (parts[1] || ""), value: parts[0] };
-    });
-    nexion.notifications.showPicker({
-      message: "Select a container to restart:",
-      items: items,
-      title: "Docker Restart"
-    }, function (name) {
-      if (name !== null) {
-        nexion.terminal.runInFloatingWindow("docker restart " + name, {
-          title: "Docker Restart: " + name
-        });
-      }
+  ["start", "stop", "restart"].forEach(function (verb) {
+    nexion.commands.register("docker." + verb, function () {
+      pickContainer(verb !== "start", "Select a container to " + verb + ":", "Docker " + verb, function (name) {
+        nexion.terminal.runInFloatingWindow("docker " + verb + " " + shellQuote(name), { title: "Docker " + verb + ": " + name });
+      });
     });
   });
 
   nexion.commands.register("docker.logs", function () {
-    var result = nexion.process.spawn("docker", ["ps", "--format", "{{.Names}}\t{{.Status}}"]);
-    if (result.exitCode !== 0 || !result.stdout.trim()) {
-      nexion.notifications.showWarning("No running containers.");
-      return;
-    }
-    var lines = result.stdout.trim().split("\n");
-    var items = lines.map(function (line) {
-      var parts = line.split("\t");
-      return { label: parts[0] + "  —  " + (parts[1] || ""), value: parts[0] };
-    });
-    nexion.notifications.showPicker({
-      message: "Select a container to follow logs:",
-      items: items,
-      title: "Docker Logs"
-    }, function (name) {
-      if (name !== null) {
-        nexion.terminal.runInFloatingWindow("docker logs -f " + name, {
-          title: "Docker Logs: " + name
-        });
-      }
+    pickContainer(true, "Select a container to follow logs:", "Docker Logs", function (name) {
+      nexion.terminal.runInFloatingWindow("docker logs -f " + shellQuote(name), { title: "Docker Logs: " + name });
     });
   });
 
+  // Compose says so itself when the project has no compose file.
   nexion.commands.register("docker.compose.up", function () {
-    var hasCompose = nexion.fs.exists("docker-compose.yml") || nexion.fs.exists("docker-compose.yaml") || nexion.fs.exists("compose.yml");
-    if (!hasCompose) {
-      nexion.notifications.showWarning("No docker-compose file found in project root.");
-      return;
-    }
-    nexion.terminal.runInFloatingWindow("docker compose up -d", {
-      title: "Docker Compose Up"
-    });
+    nexion.terminal.runInFloatingWindow("docker compose up -d", { title: "Docker Compose Up" });
   });
 
   nexion.commands.register("docker.compose.down", function () {
-    nexion.terminal.runInFloatingWindow("docker compose down", {
-      title: "Docker Compose Down"
-    });
+    nexion.terminal.runInFloatingWindow("docker compose down", { title: "Docker Compose Down" });
   });
 }
 
-function deactivate() {}
+function deactivate() {
+  // The app kills every process the plugin started; this only drops the
+  // timers and the shared state.
+  service.stop();
+  openPanels = 0;
+}

@@ -1,8 +1,8 @@
 {
   "identifier": "com.nexion.official.docker-manager",
   "name": "Docker Manager",
-  "version": "1.0.0",
-  "description": "Manage Docker containers from the toolbar — start, stop, restart, and inspect containers without leaving Nexion.",
+  "version": "2.0.0",
+  "description": "Manage Docker containers in a clickable panel: filter, inspect, follow logs and stats, start, stop and open a shell.",
   "author": "Nexion",
   "main": "main.js",
   "icon": "icon.png",
@@ -14,40 +14,31 @@
       {
         "id": "docker",
         "displayName": "Docker",
-        "tooltip": "List Containers",
+        "tooltip": "Containers",
         "systemIcon": "shippingbox.fill",
-        "action": "docker.ps",
-        "execution": "floating"
+        "action": "docker.open"
       }
     ],
     "commands": [
+      { "id": "docker.open", "title": "Docker: Open Containers" },
+      { "id": "docker.openSidebar", "title": "Docker: Show Containers in the Sidebar" },
+      { "id": "docker.openWindow", "title": "Docker: Open Containers in a Window" },
+      { "id": "docker.ps", "title": "Docker: List Containers (Terminal)" },
+      { "id": "docker.start", "title": "Docker: Start Container" },
+      { "id": "docker.stop", "title": "Docker: Stop Container" },
+      { "id": "docker.restart", "title": "Docker: Restart Container" },
+      { "id": "docker.logs", "title": "Docker: Show Logs" },
+      { "id": "docker.compose.up", "title": "Docker: Compose Up" },
+      { "id": "docker.compose.down", "title": "Docker: Compose Down" }
+    ],
+    "webPanels": [
       {
-        "id": "docker.ps",
-        "title": "Docker: List Containers"
-      },
-      {
-        "id": "docker.start",
-        "title": "Docker: Start Container"
-      },
-      {
-        "id": "docker.stop",
-        "title": "Docker: Stop Container"
-      },
-      {
-        "id": "docker.restart",
-        "title": "Docker: Restart Container"
-      },
-      {
-        "id": "docker.logs",
-        "title": "Docker: Show Logs"
-      },
-      {
-        "id": "docker.compose.up",
-        "title": "Docker: Compose Up"
-      },
-      {
-        "id": "docker.compose.down",
-        "title": "Docker: Compose Down"
+        "id": "containers",
+        "title": "Containers",
+        "icon": "shippingbox",
+        "entry": "ui/index.html",
+        "placements": ["pane", "sidebar", "floating"],
+        "defaultPlacement": "pane"
       }
     ]
   },
