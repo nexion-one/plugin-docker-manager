@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Containers</title>
+  <link rel="stylesheet" href="nexion-plugin://nexion/base.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="nx-app">
+    <div id="remote" class="remote" hidden>
+      Local Docker on this Mac: this tab is on a remote host.
+    </div>
+
+    <div class="nx-split" id="split">
+      <section class="nx-master">
+        <div class="m-top">
+          <label class="field" id="filter-field">
+            <span class="field-icon" data-icon="search"></span>
+            <input id="filter" type="search" placeholder="Filter by name, image, port" autocomplete="off" spellcheck="false">
+            <button id="refresh" class="icon-btn" title="Refresh" data-icon="refresh"></button>
+          </label>
+          <div class="counters" id="counters" role="group" aria-label="Show">
+            <button class="counter" data-state="running"><b data-count="running"></b><span>running</span></button>
+            <button class="counter failing" data-state="failing"><b data-count="failing"></b><span>failing</span></button>
+            <button class="counter" data-state="stopped"><b data-count="stopped"></b><span>stopped</span></button>
+          </div>
+        </div>
+        <div class="nx-scroll" id="list" role="listbox" tabindex="0" aria-label="Containers"></div>
+      </section>
+
+      <section class="nx-detail" id="detail" aria-live="polite"></section>
+    </div>
+  </div>
+  <script src="logic.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

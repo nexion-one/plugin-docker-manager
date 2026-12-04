@@ -1,41 +1,47 @@
 # Docker Manager
 
-Plugin for [Nexion](https://nexion.one) to manage Docker containers from the toolbar — start, stop, restart, and inspect containers without leaving the app.
+Plugin for [Nexion](https://nexion.one): the local Docker containers in a clickable panel, as a pane, a sidebar card or a window of its own.
 
-## Features
+## Panel
 
-- **List containers** — shows all containers with status and ports via `docker ps`
-- **Start/Stop/Restart** — container lifecycle management with interactive picker
-- **View logs** — real-time log tailing with `-f` in a floating window
-- **Docker Compose** — support for `compose up -d` and `compose down`
-- **Floating window** — commands run in isolated terminal windows with custom titles
-- **Interactive picker** — formatted container list (name + status) for quick selection
+- **Overview**: three counters (running, failing, stopped) that also filter the list. Failing means a container that should be up and is not: unhealthy, restarting in a loop, or exited with an error under a restart policy. Those are listed first under "Needs attention", with the reason and a one-click fix.
+- **List**: grouped by compose project (the open project's first), one line per service with its first published port. Compose up and down per project on hover.
+- **Filter**: by name, image, compose service or port.
+- **Detail**: start or stop, restart, a shell in the container, and a menu with copy ID and remove (confirmed in the panel). Live CPU and memory with a one-minute trend while the container runs.
+- **Logs**: followed live from the last 500 lines; time and level in their own columns; search with highlights and next/previous match, "matching only", and Follow. The panel keeps the last 5,000 lines.
+- **Details**: image, command, start time, restart policy, health with the last check's output, ports as links to `http://localhost:<port>`, mounts, networks, network and disk activity.
+- **Environment**: filterable, copy per value. Values whose name looks secret (password, token, key...) or a password inside a URL stay hidden until shown.
+- **Responsive**: narrow (sidebar) shows the list and opens the detail in its place; wide shows list and detail side by side. Follows the app's light and dark appearance and accent colour.
+
+The panel always talks to the Docker daemon of this Mac. In a tab connected over SSH it says so.
+
+## Cost
+
+Nothing runs while no panel is open. With panels open, one `docker events` stream (or polling every 10 seconds when events are not available) keeps a single list fresh for all of them. Stats run only while a running container's detail is shown, logs only while the Logs tab is on screen, and one `docker inspect` per refresh reads the restart policy of containers that exited with an error. Everything stops when the panel closes.
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
-| `docker.ps` | List active containers |
-| `docker.start` | Start a stopped container |
-| `docker.stop` | Stop a running container |
-| `docker.restart` | Restart a container |
-| `docker.logs` | Show container logs |
-| `docker.compose.up` | Run `docker compose up -d` |
-| `docker.compose.down` | Run `docker compose down` |
+| `docker.open` | Open the panel where the plugin puts it by default (a pane) |
+| `docker.openSidebar` | Show the panel as a sidebar card |
+| `docker.openWindow` | Open the panel in a window of its own |
+| `docker.ps` | The terminal table of 1.0 |
+| `docker.start`, `docker.stop`, `docker.restart` | Pick a container and run the action in a terminal |
+| `docker.logs` | Pick a container and follow its logs in a terminal |
+| `docker.compose.up`, `docker.compose.down` | Compose in the project root |
 
-## Supported Compose Files
-
-The plugin auto-detects:
-- `docker-compose.yml`
-- `docker-compose.yaml`
-- `compose.yml`
+On a Nexion without web panels, the toolbar button and the open commands show the 1.0 terminal table.
 
 ## Requirements
 
-- Docker CLI installed and available in PATH
-- Compatible with Docker Engine and Docker Desktop
+- Docker CLI on the PATH (Docker Desktop, OrbStack, Colima, Docker Engine).
 
 ## Permissions
 
-- `terminal.send` — to send commands to the terminal
-- `process.spawn` — to run Docker commands
+- `process.spawn`: to run `docker`.
+- `terminal.send`: for the shell, compose and the 1.0 commands, which run in a floating terminal.
+
+## Development
+
+`ui/logic.js` holds the parts of the panel that need no page (failing rule, secret names, log line parsing, times). Its tests run with `node --test test/*.test.js`.
